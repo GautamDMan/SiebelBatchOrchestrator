@@ -18,9 +18,20 @@
  *       Property Service        business service name
  *       Property Method         method name
  *       Property StopOnError    optional per-step override (Y/N)
+ *       Property ConditionLogic "AND" (default) | "OR": how the Condition children combine
+ *       Child    type "Condition" (0..n)  the step runs only if the condition(s) are true,
+ *                                          otherwise it is "Skipped" (SkipReason is set)
+ *           Property Left       value, or ${Step.Prop} / ${Input.Prop}
+ *           Property Operator   ==  !=  <  <=  >  >=   (or EQ NE LT LE GT GE)
+ *                               CONTAINS  STARTSWITH  ISNULL  NOTNULL
+ *           Property Right      value or reference (ignored for ISNULL / NOTNULL)
+ *           Property Type       "Auto" (default: numeric if BOTH sides are numbers, else text)
+ *                               | "Number" (error if not numeric) | "String"
+ *           Property IgnoreCase "Y" = case-insensitive text comparison
  *       Child    type "Inputs"  = the input property set for that BS method
  *           Property <name> = <value>
  *           Property <name> = "${GetAcct.AccountId}"      <- output of earlier step
+ *           Property <name> = "${Input.CustomerId}"       <- property set on the batch call itself
  *           Property <name> = "Prefix-${GetAcct.Name}-X"   <- embedded reference
  *           Property $MergeOutput = "GetAcct"              <- copy ALL props + children
  *                                                             of that step's output
@@ -35,7 +46,8 @@
  *   Property FailedStep   = name of first failed step (if any)
  *   Property ErrorMessage = error text of first failed step (if any)
  *   Child type "StepResult" (one per executed step)
- *       Property Name, Service, Method, Status ("Success"/"Error"/"Skipped"), ErrorMessage
+ *       Property Name, Service, Method, Status ("Success"/"Error"/"Skipped"), ErrorMessage,
+ *                SkipReason ("Condition not met" when a Condition was false)
  *       Child type "Output" = the exact output PS returned by that BS method
  *
  * ---------------------------------------------------------------------------
@@ -94,10 +106,12 @@ function ExecuteBatch (Inputs, Outputs)
 	var stopped    = false;
 	var count      = Inputs.GetChildCount();
 	var stepNo     = 0;
-	var i, step, stepName, svcName, method, stopFlag, ok, resPS;
+	var i, step, stepName, svcName, method, stopFlag, status, resPS;
 
 	try
 	{
+		results["Input"] = Inputs;     // reserved name: ${Input.Prop} = property of the batch call
+
 		for (i = 0; i < count; i++)
 		{
 			step = Inputs.GetChild(i);
@@ -123,10 +137,10 @@ function ExecuteBatch (Inputs, Outputs)
 				continue;
 			}
 
-			ok = RunStep(step, stepName, svcName, method, results, resPS);
+			status = RunStep(step, stepName, svcName, method, results, resPS);
 			Outputs.AddChild(resPS);
 
-			if (!ok)
+			if (status == "Error")
 			{
 				if (overall == "Success")
 				{
@@ -160,7 +174,7 @@ function ExecuteBatch (Inputs, Outputs)
 	}
 }
 
-// Runs one step. Returns true on success. Fills resPS with status/output.
+// Runs one step. Returns "Success", "Error" or "Skipped" (condition false). Fills resPS.
 function RunStep (step, stepName, svcName, method, results, resPS)
 {
 	var svc = null, svcIn = null, svcOut = null, outCopy = null;
@@ -173,7 +187,16 @@ function RunStep (step, stepName, svcName, method, results, resPS)
 			throw "Service '" + svcName + "' is not allowed through the batch wrapper.";
 
 		if (results[stepName] != null)
-			throw "Duplicate step name '" + stepName + "'.";
+			throw "Duplicate or reserved step name '" + stepName + "' ('Input' is reserved).";
+
+		if (!EvalConditions(step, results))
+		{
+			// empty output, so later ${Step.Prop} references to this step resolve to ""
+			results[stepName] = TheApplication().NewPropertySet();
+			resPS.SetProperty("Status", "Skipped");
+			resPS.SetProperty("SkipReason", "Condition not met");
+			return "Skipped";
+		}
 
 		svcIn  = BuildInputs(step, results);
 		svcOut = TheApplication().NewPropertySet();
@@ -186,7 +209,7 @@ function RunStep (step, stepName, svcName, method, results, resPS)
 		outCopy.SetType("Output");
 		resPS.AddChild(outCopy);
 		resPS.SetProperty("Status", "Success");
-		return true;
+		return "Success";
 	}
 	catch (e)
 	{
@@ -195,7 +218,7 @@ function RunStep (step, stepName, svcName, method, results, resPS)
 		if (siebErr != "" && msg.indexOf(siebErr) < 0) msg = msg + " | " + siebErr;
 		resPS.SetProperty("Status", "Error");
 		resPS.SetProperty("ErrorMessage", msg);
-		return false;
+		return "Error";
 	}
 	finally
 	{
@@ -299,6 +322,111 @@ function ResolveValue (val, results)
 		start = s.indexOf("${", start + repl.length);
 	}
 	return s;
+}
+
+// ---------------------------------------------------------------------------
+// Conditions
+// ---------------------------------------------------------------------------
+
+// True if the step should run. No Condition children = always run.
+// ConditionLogic "AND" (default): all must be true.  "OR": at least one must be true.
+function EvalConditions (step, results)
+{
+	var useOr = (step.GetProperty("ConditionLogic") == "OR");
+	var cnt = step.GetChildCount();
+	var found = false;
+	var c, node, res;
+
+	for (c = 0; c < cnt; c++)
+	{
+		node = step.GetChild(c);
+		if (node.GetType() != "Condition") continue;
+
+		found = true;
+		res = EvalCondition(node, results);
+		if (useOr && res) return true;
+		if (!useOr && !res) return false;
+	}
+	node = null;
+
+	if (!found) return true;
+	return (useOr ? false : true);
+}
+
+// Evaluates one Condition child. Left/Right may contain ${Step.Prop} / ${Input.Prop}.
+function EvalCondition (node, results)
+{
+	var op    = node.GetProperty("Operator").toUpperCase();
+	var left  = "" + ResolveValue(node.GetProperty("Left"), results);
+	var right = "" + ResolveValue(node.GetProperty("Right"), results);
+	var type  = node.GetProperty("Type");
+	var ignoreCase = (node.GetProperty("IgnoreCase") == "Y");
+
+	// Unary operators. A missing property resolves to "", which counts as null.
+	if (op == "ISNULL")  return (left == "");
+	if (op == "NOTNULL") return (left != "");
+
+	var s1 = left, s2 = right;
+	if (ignoreCase) { s1 = s1.toUpperCase(); s2 = s2.toUpperCase(); }
+
+	// Text-only operators
+	if (op == "CONTAINS")   return (s1.indexOf(s2) >= 0);
+	if (op == "STARTSWITH") return (s1.indexOf(s2) == 0);
+
+	// Comparison operators: decide numeric or text
+	var useNum;
+	if (type == "Number")
+	{
+		if (!IsNum(left) || !IsNum(right))
+			throw "Condition has Type=Number but a value is not numeric (Left='" + left + "', Right='" + right + "').";
+		useNum = true;
+	}
+	else if (type == "String")
+		useNum = false;
+	else
+		useNum = (IsNum(left) && IsNum(right));       // Auto
+
+	var cmp;
+	if (useNum)
+	{
+		var n1 = parseFloat(left), n2 = parseFloat(right);
+		cmp = (n1 < n2) ? -1 : ((n1 > n2) ? 1 : 0);
+	}
+	else
+		cmp = (s1 < s2) ? -1 : ((s1 > s2) ? 1 : 0);
+
+	switch (op)
+	{
+		case "==": case "=": case "EQ":  return (cmp == 0);
+		case "!=": case "<>": case "NE": return (cmp != 0);
+		case "<":  case "LT":            return (cmp < 0);
+		case "<=": case "LE":            return (cmp <= 0);
+		case ">":  case "GT":            return (cmp > 0);
+		case ">=": case "GE":            return (cmp >= 0);
+	}
+	throw "Unknown condition operator '" + node.GetProperty("Operator") + "'.";
+}
+
+// True if s looks like a plain number: optional sign, digits, at most one ".".
+// (No thousands separators or locale decimal commas.)
+function IsNum (s)
+{
+	s = "" + s;
+	var len = s.length;
+	var i = 0, digits = 0, dots = 0, ch;
+	if (len == 0) return false;
+
+	ch = s.charAt(0);
+	if (ch == "-" || ch == "+") i = 1;
+
+	for (; i < len; i++)
+	{
+		ch = s.charAt(i);
+		if (ch >= "0" && ch <= "9") digits++;
+		else if (ch == ".") { dots++; if (dots > 1) return false; }
+		else return false;
+	}
+	return (digits > 0);
 }
 
 function HasKeys (obj)

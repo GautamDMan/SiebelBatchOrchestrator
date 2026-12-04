@@ -60,6 +60,9 @@ Inputs
      ├─ Service     = "XX Account Service"
      ├─ Method      = "GetAccount"
      ├─ StopOnError = "Y" | "N"    optional per-step override of the batch setting
+     ├─ ConditionLogic = "AND" | "OR"   how the Condition children combine (default AND)
+     ├─ [Condition]  (0..n)        step runs only if true, otherwise it is "Skipped"
+     │    └─ Left, Operator, Right, Type, IgnoreCase
      └─ [Inputs]                   the input property set for that method
          ├─ <prop> = <value>
          ├─ <prop> = "${GetAcct.AccountId}"
@@ -74,11 +77,12 @@ Inputs
 | `${Step.Prop}` | Value of property `Prop` in the output of step `Step`. Can appear anywhere inside a value. |
 | `"Hello ${S1.Name}, order ${S1.Id}"` | Several references embedded in one string. |
 | `$MergeOutput = "Step"` | Copy **all** properties and children of that step's output into this input. |
+| `${Input.Prop}` | Property `Prop` set on the batch call itself (batch-level parameter). `Input` is a reserved step name. |
 
 Rules:
 
 - A step can only reference steps that ran **earlier** in the list.
-- Step names must not contain a dot (the reference is split at the first dot).
+- Step names must not contain a dot (the reference is split at the first dot), and must not be `Input`.
 - Property names may contain spaces and dots, for example `${S1.Order Id}`.
 - A reference to a property that does not exist resolves to an empty string.
 - A reference to an unknown or not-yet-run step makes the step fail with a clear message.
@@ -96,8 +100,46 @@ Outputs
      ├─ Name, Service, Method
      ├─ Status       = "Success" | "Error" | "Skipped"
      ├─ ErrorMessage (only on Error)
+     ├─ SkipReason   ("Condition not met", only when skipped by a condition)
      └─ [Output]                    exactly what the called method returned
 ```
+
+## Conditions (run a step only if...)
+
+Add one or more `Condition` children to a step. If the condition is false the step is **not run**,
+gets `Status = Skipped` with `SkipReason = Condition not met`, and the batch carries on
+(a skipped step is not a failure).
+
+```
+[Step] Name="Notify" ...
+   ├─ [Condition] Left="${Check.Status}" Operator="==" Right="Active"
+   ├─ [Condition] Left="${Check.Credit}" Operator=">"  Right="1000"
+   └─ [Inputs] ...
+```
+
+| Property | Meaning |
+|---|---|
+| `Left`, `Right` | A literal, or a reference: `${Step.Prop}` (earlier step output) or `${Input.Prop}` (batch parameter). |
+| `Operator` | `==` `!=` `<` `<=` `>` `>=` (or `EQ NE LT LE GT GE`, handy in XML where `<` must be escaped), `CONTAINS`, `STARTSWITH`, `ISNULL`, `NOTNULL`. |
+| `Type` | `Auto` (default): numeric compare if **both** sides are numbers, otherwise text. `Number`: numeric, the step errors if a side is not numeric. `String`: always text. |
+| `IgnoreCase` | `Y` = case-insensitive text comparison, `CONTAINS` and `STARTSWITH` included. |
+| step `ConditionLogic` | `AND` (default): all conditions true. `OR`: at least one true. |
+
+Notes:
+
+- **Null** means an empty value or a property that does not exist. `ISNULL` and `NOTNULL` only use `Left`.
+- **Numbers** are plain numbers (`-12.5`). Values like `1,234.50` or `1.234,50` are not recognised as numbers:
+  under `Auto` they are compared as text, under `Number` the step errors.
+- **Text compare** is case-sensitive unless `IgnoreCase = "Y"`, and is alphabetical, so `"9" > "10"` as text.
+  If a value might be empty, add a `NOTNULL` condition first, because `""` compared with a number is a text compare.
+- **Skipped steps and references.** A step skipped by a condition gets an empty output, so a later
+  `${Step.Prop}` to it resolves to an empty string. Test it with `ISNULL` or `NOTNULL` if that matters.
+- **Skipped because of an earlier failure** (stop-on-error) is different: those steps do not run and have no output,
+  so referencing them fails the step.
+- A bad operator, or `Type = Number` with a non-numeric value, makes that step `Error` (normal stop-on-error rules apply).
+
+Builder helpers: `AddCondition(step, left, op, right, type)` (server examples) and
+`BatchClient.addCondition(step, left, op, right, type)` (Open UI). Add conditions before the step goes into the batch.
 
 ## Error handling
 
@@ -124,6 +166,7 @@ All runnable examples are in `BatchOrchestrator_ServerExamples.js` (run them via
 | 6 | `RaiseError = "Y"` | `InvokeMethod` fails, error is caught |
 | 7 | Bad reference | S1 `Error`: step `Nope` is unknown or has not run yet |
 | 8 | Real-world template (account, contacts, activity) | Placeholder services, adapt to yours |
+| 9 | Conditions: `==`, `>`, `<`, `ISNULL`, `NOTNULL`, AND / OR, `${Input.Prop}` | Notify, Review, Vip, run; Hold, Flag skipped |
 
 ### Minimal server-script call
 

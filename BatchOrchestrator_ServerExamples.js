@@ -1,6 +1,6 @@
 /*
  * Business Service : XX Batch Orchestrator Examples   (TEST service, do not ship to production)
- * Method           : RunExample        Input property "Example" = 1..8
+ * Method           : RunExample        Input property "Example" = 1..9
  * Output           : property "Result" = readable dump of the batch response
  *
  * HOW TO USE
@@ -22,6 +22,7 @@
  *   6  RaiseError = "Y": failure is raised as an error to the caller
  *   7  Bad reference (unknown step) is reported as a step error
  *   8  Real-world template: account -> contacts -> create activity
+ *   9  Conditions: ==, >, <, ISNULL, NOTNULL, AND / OR, ${Input.Prop} batch parameter
  */
 
 var BATCH_BS = "XX Batch Orchestrator";
@@ -44,7 +45,8 @@ function Service_PreInvokeMethod (MethodName, Inputs, Outputs)
 				case "6": text = Example6_RaiseError(); break;
 				case "7": text = Example7_BadReference(); break;
 				case "8": text = Example8_RealWorldTemplate(); break;
-				default:  text = "Set input property Example to 1..8";
+				case "9": text = Example9_Conditions(); break;
+				default:  text = "Set input property Example to 1..9";
 			}
 		}
 		catch (e)
@@ -216,9 +218,63 @@ function Example8_RealWorldTemplate ()
 	return s;
 }
 
+// 9. Conditions. The batch call itself carries a parameter (VipCode), read as ${Input.VipCode}.
+//    Check   Echo returns Status = Active, Credit = 1500 (no Region)
+//    Notify  runs if Status == Active AND Credit > 1000 (numeric compare)      -> Success
+//    Hold    runs if Status == Suspended                                       -> Skipped
+//    Review  runs if Region is null OR Credit < 100   (ConditionLogic = OR)    -> Success
+//    Vip     runs if the batch parameter VipCode is not null                   -> Success
+//    Flag    runs if Credit >= 2000 (Type = Number, forced numeric compare)    -> Skipped
+function Example9_Conditions ()
+{
+	var steps = new Array();
+	steps[0] = NewStep("Check", "Workflow Utilities", "Echo",
+	                   {"Status": "Active", "Credit": "1500"}, null, null);
+
+	steps[1] = NewStep("Notify", "Workflow Utilities", "Echo",
+	                   {"Msg": "Credit OK for ${Check.Status} account"}, null, null);
+	AddCondition(steps[1], "${Check.Status}", "==", "Active", null);
+	AddCondition(steps[1], "${Check.Credit}", ">", "1000", null);
+
+	steps[2] = NewStep("Hold", "Workflow Utilities", "Echo", {"Msg": "On hold"}, null, null);
+	AddCondition(steps[2], "${Check.Status}", "==", "Suspended", null);
+
+	steps[3] = NewStep("Review", "Workflow Utilities", "Echo", {"Msg": "Needs review"}, null, null);
+	steps[3].SetProperty("ConditionLogic", "OR");
+	AddCondition(steps[3], "${Check.Region}", "ISNULL", null, null);
+	AddCondition(steps[3], "${Check.Credit}", "<", "100", null);
+
+	steps[4] = NewStep("Vip", "Workflow Utilities", "Echo",
+	                   {"Msg": "VIP code ${Input.VipCode}"}, null, null);
+	AddCondition(steps[4], "${Input.VipCode}", "NOTNULL", null, null);
+
+	steps[5] = NewStep("Flag", "Workflow Utilities", "Echo", {"Msg": "High credit"}, null, null);
+	AddCondition(steps[5], "${Check.Credit}", ">=", "2000", "Number");
+
+	var out = RunBatch(steps, {"VipCode": "V-9"});
+	var s = PSToString(out, "");
+	out = null;
+	return s;
+}
+
 /* ------------------------------------------------------------------ *
  * HELPERS (copy these into your own caller)
  * ------------------------------------------------------------------ */
+
+// Adds a Condition child to a step. Call it BEFORE the step is added to a batch.
+//   op   "==" "!=" "<" "<=" ">" ">=" "CONTAINS" "STARTSWITH" "ISNULL" "NOTNULL" (or EQ NE LT LE GT GE)
+//   right/type can be null (type "Auto" | "Number" | "String")
+function AddCondition (step, left, op, right, type)
+{
+	var c = TheApplication().NewPropertySet();
+	c.SetType("Condition");
+	c.SetProperty("Left", left);
+	c.SetProperty("Operator", op);
+	if (right != null) c.SetProperty("Right", right);
+	if (type != null && type != "") c.SetProperty("Type", type);
+	step.AddChild(c);
+	c = null;
+}
 
 // Builds one "Step" property set.
 //   inputProps    plain object {"Prop": "value"} or null

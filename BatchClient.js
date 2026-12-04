@@ -34,6 +34,20 @@ define("siebel/custom/BatchClient", [], function () {
 		return step;
 	}
 
+	// Adds a Condition to a step BEFORE the step is passed to run().
+	//   op   : "==" "!=" "<" "<=" ">" ">=" "CONTAINS" "STARTSWITH" "ISNULL" "NOTNULL"
+	//   right: omit/null for ISNULL and NOTNULL
+	//   type : "Auto" (default) | "Number" | "String"
+	// Several conditions combine with AND; call step.SetProperty("ConditionLogic", "OR") for OR.
+	function addCondition(step, left, op, right, type) {
+		var c = newPS("Condition");
+		c.SetProperty("Left", left);
+		c.SetProperty("Operator", op);
+		if (right !== undefined && right !== null) { c.SetProperty("Right", right); }
+		if (type) { c.SetProperty("Type", type); }
+		step.AddChild(c);
+	}
+
 	// Open UI normally wraps the service response in a "ResultSet" child. Unwrap it if present.
 	// (Log the raw response once in your version to confirm.)
 	function unwrap(out) {
@@ -89,6 +103,7 @@ define("siebel/custom/BatchClient", [], function () {
 
 	return {
 		newStep: newStep,
+		addCondition: addCondition,
 		run: run,
 		getStepOutput: getStepOutput
 	};

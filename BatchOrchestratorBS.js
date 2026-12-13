@@ -13,11 +13,15 @@
  * Inputs (type: anything)
  *   Property  StopOnError = "Y" | "N"   (default Y; stop at first failed step)
  *   Property  RaiseError  = "Y" | "N"   (default N; Y = raise error to UI if any step failed)
+ *   Property  ReturnOutput = "Y" | "N"  (default Y; N = do not send step outputs back, see Step below)
  *   Child     type "Step"   (one per BS call, executed in order)
  *       Property Name           unique alias, e.g. "GetAcct"   (default Step1, Step2...)
  *       Property Service        business service name
  *       Property Method         method name
  *       Property StopOnError    optional per-step override (Y/N)
+ *       Property ReturnOutput   optional per-step override (Y/N). "N" = the output is still kept on the
+ *                               server for ${Step.Prop} / $MergeOutput references by later steps, but it is
+ *                               NOT included in the response (smaller response, less network traffic)
  *       Property ConditionLogic "AND" (default) | "OR": how the Condition children combine
  *       Child    type "Condition" (0..n)  the step runs only if the condition(s) are true,
  *                                          otherwise it is "Skipped" (SkipReason is set)
@@ -47,7 +51,8 @@
  *   Property ErrorMessage = error text of first failed step (if any)
  *   Child type "StepResult" (one per executed step)
  *       Property Name, Service, Method, Status ("Success"/"Error"/"Skipped"), ErrorMessage,
- *                SkipReason ("Condition not met" when a Condition was false)
+ *                SkipReason ("Condition not met" when a Condition was false),
+ *                OutputOmitted = "Y" when ReturnOutput = "N" removed the Output child
  *       Child type "Output" = the exact output PS returned by that BS method
  *
  * ---------------------------------------------------------------------------
@@ -85,6 +90,18 @@
 // through this wrapper, e.g. var ALLOWED = {"XX Account Service": 1, "XX Order Service": 1};
 var ALLOWED = {};
 
+// Safety limits -------------------------------------------------------------------------
+// SELF_NAME : must equal this business service's name in Tools. A step may not call it
+//             (stops a batch from starting nested batches).
+// MAX_STEPS : maximum number of steps per call (0 = no limit).
+var SELF_NAME = "XX Batch Orchestrator";
+var MAX_STEPS = 20;
+
+// Re-entry guard: >0 while an ExecuteBatch is running, so a nested call (for example through
+// another service that calls this one) is rejected. Best effort: it covers calls that reach
+// this same service instance. The SELF_NAME check below covers direct self-calls.
+var gDepth = 0;
+
 function Service_PreInvokeMethod (MethodName, Inputs, Outputs)
 {
 	if (MethodName == "ExecuteBatch")
@@ -107,7 +124,25 @@ function ExecuteBatch (Inputs, Outputs)
 	var count      = Inputs.GetChildCount();
 	var stepNo     = 0;
 	var i, step, stepName, svcName, method, stopFlag, status, resPS;
+	var nSteps = 0, j;
 
+	if (gDepth > 0)
+		throw "Nested batch calls are not allowed.";
+
+	for (j = 0; j < count; j++)
+	{
+		if (Inputs.GetChild(j).GetType() == "Step") nSteps++;
+	}
+	if (MAX_STEPS > 0 && nSteps > MAX_STEPS)
+	{
+		Outputs.SetProperty("Status", "Error");
+		Outputs.SetProperty("ErrorMessage", "Too many steps (" + nSteps + "). The maximum is " + MAX_STEPS + ".");
+		if (raiseErr)
+			TheApplication().RaiseErrorText(Outputs.GetProperty("ErrorMessage"));
+		return;
+	}
+
+	gDepth++;
 	try
 	{
 		results["Input"] = Inputs;     // reserved name: ${Input.Prop} = property of the batch call
@@ -157,6 +192,7 @@ function ExecuteBatch (Inputs, Outputs)
 	}
 	finally
 	{
+		gDepth--;
 		// release PropertySets
 		for (var k in results) { results[k] = null; }
 		results = null;
@@ -183,6 +219,9 @@ function RunStep (step, stepName, svcName, method, results, resPS)
 		if (svcName == "" || method == "")
 			throw "Step '" + stepName + "' needs both Service and Method.";
 
+		if (svcName == SELF_NAME)
+			throw "Step '" + stepName + "' may not call the batch wrapper itself.";
+
 		if (HasKeys(ALLOWED) && ALLOWED[svcName] == null)
 			throw "Service '" + svcName + "' is not allowed through the batch wrapper.";
 
@@ -205,9 +244,20 @@ function RunStep (step, stepName, svcName, method, results, resPS)
 
 		results[stepName] = svcOut;          // keep for later ${stepName.Prop} references
 
-		outCopy = svcOut.Copy();
-		outCopy.SetType("Output");
-		resPS.AddChild(outCopy);
+		// ReturnOutput: step setting wins, else the batch setting, else "Y".
+		// "N" keeps the output for later steps but leaves it out of the response.
+		var returnOut = step.GetProperty("ReturnOutput");
+		if (returnOut == "") returnOut = results["Input"].GetProperty("ReturnOutput");
+
+		if (returnOut != "N")
+		{
+			outCopy = svcOut.Copy();
+			outCopy.SetType("Output");
+			resPS.AddChild(outCopy);
+		}
+		else
+			resPS.SetProperty("OutputOmitted", "Y");
+
 		resPS.SetProperty("Status", "Success");
 		return "Success";
 	}
